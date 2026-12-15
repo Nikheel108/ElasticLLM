@@ -1,13 +1,19 @@
 """FastAPI route definitions."""
 from __future__ import annotations
 import asyncio, csv, io, json, uuid
+import random
 from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, Field
 from app.schemas import InferenceRequest, RequestAccepted, RequestStatus
 from app.core.queue_manager import QueueFullError
 from app.experiments.workload_generator import SCENARIOS
 
 router=APIRouter()
+
+class DefaultModelUpdate(BaseModel):
+    model: str = Field(min_length=1,max_length=200)
+
 @router.get("/health")
 async def health(request: Request):
     app=request.app.state; available=await app.backend.is_available()
@@ -61,10 +67,87 @@ async def metrics(request: Request): return await request.app.state.metrics.summ
 @router.get("/api/v1/models")
 async def models(request: Request):
     app=request.app.state
-    try: available=await app.backend.models()
-    except Exception as exc: available=[]; error=str(exc)
-    else: error=None
-    return {"configured":list(app.router.profiles),"available":available,"default":app.settings.default_model,"error":error}
+    try:
+        raw=await app.backend.models(); details=app.registry.refresh({"models":raw})
+    except Exception as exc:
+        app.registry.mark_unavailable(str(exc)); details=app.registry.list_models()
+    return {"configured":list(app.router.profiles),"available":app.registry.identifiers(),"models":details,"default":app.settings.default_model,"error":app.registry.error,"last_refreshed":app.registry.last_refreshed}
+
+@router.post("/api/v1/models/refresh")
+async def refresh_models(request: Request):
+    app=request.app.state
+    try: details=app.registry.refresh({"models":await app.backend.models()})
+    except Exception as exc:
+        app.registry.mark_unavailable(str(exc)); raise HTTPException(503,f"Could not refresh Ollama models: {exc}")
+    return {"models":details,"available":app.registry.identifiers(),"last_refreshed":app.registry.last_refreshed}
+
+@router.put("/api/v1/models/default")
+async def set_default_model(data: DefaultModelUpdate, request: Request):
+    app=request.app.state
+    if data.model not in app.registry.identifiers(): raise HTTPException(422,"Default model must be currently installed in Ollama")
+    app.settings.default_model=data.model; app.router.default_model=data.model; app.workers.model=data.model
+    return {"default":data.model,"persisted":False}
+
+@router.get("/api/v1/models/routing-decisions")
+async def routing_decisions(request: Request):
+    return await asyncio.to_thread(request.app.state.database.rows,"routing_decisions",100)
+
+@router.get("/api/v1/models/comparison")
+async def model_comparison(request: Request):
+    rows=await asyncio.to_thread(request.app.state.database.rows,"inference_runs",10000)
+    grouped={}
+    for row in rows:
+        if not row.get("model"): continue
+        group=grouped.setdefault(row["model"],{"model":row["model"],"runs":0,"latencies":[],"throughputs":[]})
+        if row.get("success"):
+            group["runs"]+=1
+            if row.get("backend_duration_ms") is not None: group["latencies"].append(row["backend_duration_ms"])
+            if row.get("tokens_per_second") is not None: group["throughputs"].append(row["tokens_per_second"])
+    for row in grouped.values():
+        row["average_latency_ms"]=sum(row["latencies"])/len(row["latencies"]) if row["latencies"] else None
+        row["average_output_tokens_per_second"]=sum(row["throughputs"])/len(row["throughputs"]) if row["throughputs"] else None
+        del row["latencies"]; del row["throughputs"]
+    return list(grouped.values())
+
+@router.post("/api/v1/models/benchmark")
+async def benchmark_models(request: Request, seed: int=42):
+    app=request.app.state
+    if app.benchmark_lock.locked(): raise HTTPException(409,"A model benchmark is already running")
+    async with app.benchmark_lock:
+        try: app.registry.refresh({"models":await app.backend.models()}); names=app.registry.identifiers()
+        except Exception: names=[]
+        if not names: raise HTTPException(503,"No installed Ollama models are available")
+        from app.routing.quality import evaluate
+        from app.monitoring.system_monitor import sample_system
+        suite=[
+            {"id":"exact-blue","task":"exact_match","prompt":"Reply with exactly this one word and nothing else: BLUE","reference":"BLUE"},
+            {"id":"summary-cats","task":"summarization","prompt":"Summarize in one sentence: Cats are small domesticated mammals. They often live with people and are valued as companions.","reference":"Cats are domesticated mammals commonly kept as companions."},
+            {"id":"code-add","task":"code","prompt":"Write a Python function named add(a, b) that returns the sum of a and b. Output code only.","reference":"def add(a, b): return a + b"},
+            {"id":"f1-capital","task":"token_f1","prompt":"What is the capital of France? Answer briefly.","reference":"Paris"},
+        ]
+        random.Random(seed).shuffle(suite)
+        benchmark_id=str(uuid.uuid4()); output=[]
+        for name in names:
+            for case in suite:
+                before=await asyncio.to_thread(sample_system)
+                try: generated=await app.backend.generate(case["prompt"],name,96,0.0,keep_alive=app.settings.model_keep_alive,context_length=app.settings.model_context_length)
+                except Exception as exc: output.append({"model":name,"prompt_id":case["id"],"error":str(exc)}); continue
+                after=await asyncio.to_thread(sample_system)
+                measured_tokens=generated.generated_tokens
+                tps=(measured_tokens/(generated.generation_duration_ms/1000) if measured_tokens is not None and generated.generation_duration_ms else None)
+                result=evaluate(case["task"],generated.text,case["reference"])
+                row={"benchmark_id":benchmark_id,"seed":seed,"model":generated.model,"task_type":case["task"],"prompt_id":case["id"],"backend":"ollama",
+                    "total_latency_ms":generated.backend_duration_ms,"backend_duration_ms":generated.backend_duration_ms,"ttft_ms":generated.ttft_ms,"input_tokens":generated.prompt_tokens,"output_tokens":measured_tokens,
+                    "output_tokens_per_second":tps,"cpu_percent":after.get("cpu_percent"),"ram_used_gb":after.get("ram_used_gb"),"ram_percent":after.get("ram_percent"),
+                    "gpu_utilization":after.get("gpu_utilization"),"gpu_memory_used_gb":after.get("gpu_memory_used_gb"),"gpu_memory_total_gb":after.get("gpu_memory_total_gb"),
+                    "answer":generated.text,"created_at":datetime.now(timezone.utc).isoformat()}
+                await asyncio.to_thread(app.database.save_benchmark_run,row)
+                if result:
+                    metric,score=result
+                    await asyncio.to_thread(app.database.save_quality_evaluation,name,case["task"],metric,score,case["id"])
+                    row["quality_metric"]=metric; row["quality_score"]=score
+                output.append(row)
+        return {"benchmark_id":benchmark_id,"seed":seed,"models":names,"runs":output,"execution":"sequential"}
 @router.get("/api/v1/policies")
 async def policies():
     from app.core.scheduler import POLICIES, POLICY_ALIASES

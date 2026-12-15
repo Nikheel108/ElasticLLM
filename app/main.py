@@ -25,12 +25,17 @@ async def lifespan(application: FastAPI):
         fallback_throughput_tps=settings.scheduler_fallback_throughput_tps,
         time_weight=settings.scheduler_time_weight, aging_weight=settings.scheduler_aging_weight,
         urgency_weight=settings.scheduler_urgency_weight, historical_throughput_tps=historical_tps)
-    backend=OllamaClient(settings.ollama_url,settings.request_timeout); metrics=Metrics(); model_router=ModelRouter()
+    backend=OllamaClient(settings.ollama_url,settings.request_timeout); metrics=Metrics()
+    model_router=ModelRouter(weights={"quality":settings.qara_quality_weight,"latency":settings.qara_latency_weight,"resource":settings.qara_resource_weight},default_model=settings.default_model)
+    from app.routing.model_registry import ModelRegistry
+    registry=ModelRegistry(db,settings.model_context_length)
+    try: registry.refresh({"models":await backend.models()})
+    except Exception as exc: registry.mark_unavailable(str(exc))
     effective_active_limit=min(settings.max_concurrency,settings.worker_count)
     admission=AdmissionController(effective_active_limit,settings.max_ram_percent,settings.max_gpu_memory_percent,database=db)
-    workers=WorkerManager(queue,scheduler,model_router,admission,backend,db,metrics,settings.default_model,settings.worker_count)
+    workers=WorkerManager(queue,scheduler,model_router,admission,backend,db,metrics,settings.default_model,settings.worker_count,registry,settings)
     application.state.settings=settings; application.state.database=db; application.state.queue=queue; application.state.backend=backend
-    application.state.metrics=metrics; application.state.router=model_router; application.state.admission=admission; application.state.workers=workers; application.state.experiments={}
+    application.state.metrics=metrics; application.state.router=model_router; application.state.registry=registry; application.state.admission=admission; application.state.workers=workers; application.state.experiments={}; application.state.benchmark_lock=asyncio.Lock()
     await workers.start()
     async def run_exp(count,arrival_rate,repetitions=1,comparison_id=None,scenario="mixed",seed=42):
         from app.experiments.runner import run_experiment

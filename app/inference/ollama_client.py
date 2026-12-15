@@ -20,22 +20,23 @@ class OllamaClient:
         except httpx.HTTPError:
             return False
 
-    async def models(self) -> list[str]:
+    async def models(self) -> list[dict]:
         try:
             async with httpx.AsyncClient(timeout=5) as client:
                 response = await client.get(f"{self.base_url}/api/tags")
                 response.raise_for_status()
-                return [item["name"] for item in response.json().get("models", [])]
+                return response.json().get("models", [])
         except (httpx.HTTPError, ValueError, KeyError) as exc:
             raise OllamaError(f"Could not list Ollama models: {exc}") from exc
 
-    async def generate(self, prompt: str, model: str, max_tokens: int, temperature: float) -> GenerationResult:
+    async def generate(self, prompt: str, model: str, max_tokens: int, temperature: float, keep_alive: str | int | None = None, context_length: int | None = None) -> GenerationResult:
         started = time.perf_counter()
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 response = await client.post(f"{self.base_url}/api/generate", json={
                     "model": model, "prompt": prompt, "stream": False,
-                    "options": {"num_predict": max_tokens, "temperature": temperature}})
+                    "options": {"num_predict": max_tokens, "temperature": temperature, **({"num_ctx":context_length} if context_length else {})},
+                    **({"keep_alive": keep_alive} if keep_alive is not None else {})})
                 response.raise_for_status()
                 body = response.json()
         except httpx.TimeoutException as exc:

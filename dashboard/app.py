@@ -77,7 +77,7 @@ def api_get(path: str):
 
 @st.cache_data(ttl=10, show_spinner=False)
 def load_table(table: str, limit: int = 1000) -> pd.DataFrame:
-    allowed = {"requests", "inference_runs", "system_telemetry", "experiment_runs", "routing_decisions", "admission_decisions"}
+    allowed = {"requests", "inference_runs", "system_telemetry", "experiment_runs", "routing_decisions", "admission_decisions", "model_quality_evaluations"}
     if table not in allowed or not DATABASE_PATH.exists():
         return pd.DataFrame()
     try:
@@ -277,6 +277,8 @@ def render_overview() -> None:
 def render_requests() -> None:
     st.subheader("Request center", anchor=False)
     st.markdown('<div class="section-note">Submit work to the gateway queue, inspect outcomes, or cancel work that has not started.</div>', unsafe_allow_html=True)
+    model_data, _ = api_get("/api/v1/models")
+    installed = model_data.get("available", []) if isinstance(model_data, dict) else []
     with st.form("request-submit", clear_on_submit=True):
         prompt = st.text_area("Prompt", placeholder="Ask the local model something…", height=130)
         col_a, col_b, col_c, col_d = st.columns([1, 1, 1, 1])
@@ -284,6 +286,9 @@ def render_requests() -> None:
         max_tokens = col_b.number_input("Output token limit", min_value=1, max_value=settings.max_output_tokens, value=min(128, settings.max_output_tokens), step=16)
         priority = col_c.slider("Priority", min_value=0, max_value=10, value=0)
         deadline = col_d.number_input("Deadline (ms; 0 = none)", min_value=0, max_value=3_600_000, value=0, step=500)
+        auto_route = st.checkbox("Automatic QARA routing", value=True, help="Select among currently installed Ollama models using measured quality, latency, and current resource pressure.")
+        chosen_model = st.selectbox("Model", installed or [settings.default_model], disabled=auto_route,
+                                    help="Used when automatic routing is off. Only installed models are offered.")
         submitted = st.form_submit_button("Queue request", type="primary", width="stretch")
     if submitted:
         if not prompt.strip():
@@ -293,7 +298,8 @@ def render_requests() -> None:
                 response = httpx.post(
                     f"{API_ROOT}/api/v1/requests",
                     json={"prompt": prompt, "task_type": task_type, "max_output_tokens": int(max_tokens), "priority": priority,
-                          "deadline_ms": int(deadline) if deadline else None},
+                          "deadline_ms": int(deadline) if deadline else None, "auto_route": auto_route,
+                          "model": chosen_model if not auto_route else None},
                     timeout=8,
                 )
                 response.raise_for_status()
@@ -333,7 +339,7 @@ def render_requests() -> None:
     selected_id = st.selectbox("Inspect request", ids, index=ids.index(st.session_state["last_request_id"]) if st.session_state.get("last_request_id") in ids else 0)
     selected = next((row for row in frame.to_dict("records") if str(row.get("request_id")) == selected_id), {})
     with st.expander("Request details", expanded=bool(st.session_state.get("last_request_id") == selected_id)):
-        st.write({k: selected.get(k) for k in ("request_id", "status", "task_type", "selected_model", "model", "submitted_at", "queue_wait_ms", "error") if selected.get(k) is not None})
+        st.write({k: selected.get(k) for k in ("request_id", "status", "task_type", "selected_model", "model", "routing_reason", "submitted_at", "queue_wait_ms", "error") if selected.get(k) is not None})
         st.markdown("**Prompt**")
         st.text(selected.get("prompt") or "Prompt not present in retained request data.")
         result = selected.get("result")
@@ -555,6 +561,66 @@ def render_scheduling() -> None:
     st.dataframe(comparison, hide_index=True, width="stretch", alt="Measured latency, throughput, deadline, and fairness metrics by scheduler")
 
 
+def render_models() -> None:
+    st.subheader("Model management", anchor=False)
+    st.markdown('<div class="section-note">Installed Ollama models, observed performance, and transparent QARA decisions.</div>', unsafe_allow_html=True)
+    if st.button("Refresh installed models", key="refresh-models"):
+        try:
+            response=httpx.post(f"{API_ROOT}/api/v1/models/refresh",timeout=8); response.raise_for_status()
+            api_get.clear(); st.success("Model list refreshed from Ollama."); st.rerun()
+        except httpx.HTTPError as exc: st.error(f"Model refresh failed: {exc}")
+    inventory, inventory_error=api_get("/api/v1/models")
+    if inventory_error or not isinstance(inventory,dict):
+        show_empty("Model registry is unavailable.", inventory_error); return
+    installed=inventory.get("available",[])
+    st.caption(f"Default model: `{inventory.get('default')}` · Last refreshed: {inventory.get('last_refreshed') or 'not yet'}")
+    if installed:
+        default_choice=st.selectbox("Default model for QARA tie breaks",installed,index=installed.index(inventory["default"]) if inventory.get("default") in installed else 0,key="default-model-choice")
+        if st.button("Set runtime default model",key="set-default-model"):
+            try:
+                response=httpx.put(f"{API_ROOT}/api/v1/models/default",json={"model":default_choice},timeout=5); response.raise_for_status()
+                api_get.clear(); st.success("Runtime default model updated. Set ELASTICLLM_DEFAULT_MODEL in config for restart persistence."); st.rerun()
+            except httpx.HTTPError as exc: st.error(f"Could not update default model: {exc}")
+    if inventory.get("error"): st.warning(f"Ollama discovery error: {inventory['error']}")
+    models=pd.DataFrame(inventory.get("models",[]))
+    if models.empty: show_empty("Ollama reports no installed models.", "Install models with Ollama, then refresh this list.")
+    else:
+        shown=[name for name in ("name","identifier","family","parameter_size","quantization","context_length","size_bytes","available","modified_at","average_latency_ms","output_tokens_per_second","quality_scores") if name in models]
+        st.dataframe(models[shown],hide_index=True,width="stretch",alt="Installed Ollama models and registry metadata")
+    comparison,_=api_get("/api/v1/models/comparison")
+    if installed and st.button("Run sequential model benchmark",key="run-model-benchmark"):
+        with st.spinner("Running the same seeded prompt suite on each installed model in sequence…"):
+            try:
+                response=httpx.post(f"{API_ROOT}/api/v1/models/benchmark?seed=42",timeout=900); response.raise_for_status()
+                result=response.json(); api_get.clear(); load_table.clear()
+                st.success(f"Benchmark {result['benchmark_id']} completed. {len(result['runs'])} model runs recorded.")
+            except httpx.HTTPError as exc: st.error(f"Benchmark failed: {exc}")
+    st.markdown("#### Measured comparisons")
+    if comparison:
+        compare=pd.DataFrame(comparison)
+        st.dataframe(compare,hide_index=True,width="stretch",alt="Observed model latency and output throughput")
+        if "average_latency_ms" in compare and compare["average_latency_ms"].notna().any():
+            chart=compare.dropna(subset=["average_latency_ms"])[["model","average_latency_ms"]].set_index("model")
+            st.bar_chart(chart)
+        if "average_output_tokens_per_second" in compare and compare["average_output_tokens_per_second"].notna().any():
+            st.bar_chart(compare.dropna(subset=["average_output_tokens_per_second"]).set_index("model")[["average_output_tokens_per_second"]])
+    else: show_empty("No per-model latency or throughput measurements yet.", "Measurements appear after requests execute on each model.")
+    quality=load_table("model_quality_evaluations",1000)
+    st.markdown("#### Quality evaluations")
+    if quality.empty: show_empty("No answer quality evaluations recorded.", "Quality remains unscored until benchmark evaluation results are added.")
+    else: st.dataframe(quality,hide_index=True,width="stretch")
+    benchmark_rows=load_table("model_benchmark_runs",1000)
+    st.markdown("#### Benchmark measurements")
+    if benchmark_rows.empty: show_empty("No benchmark runs recorded.")
+    else:
+        columns=[c for c in ("benchmark_id","seed","model","task_type","total_latency_ms","ttft_ms","input_tokens","output_tokens","output_tokens_per_second","cpu_percent","ram_used_gb","gpu_utilization","gpu_memory_used_gb","gpu_memory_total_gb") if c in benchmark_rows]
+        st.dataframe(benchmark_rows[columns],hide_index=True,width="stretch",alt="Measured sequential per-model benchmark results")
+    decisions,_=api_get("/api/v1/models/routing-decisions")
+    st.markdown("#### Routing decision history")
+    if decisions: st.dataframe(pd.DataFrame(decisions),hide_index=True,width="stretch",alt="Persisted QARA routing decisions")
+    else: show_empty("No routing decisions recorded yet.")
+
+
 def render_resources() -> None:
     st.subheader("Resource monitor", anchor=False)
     st.markdown('<div class="section-note">Host-level readings collected by psutil and nvidia-smi. GPU values are not attributed to individual prompts.</div>', unsafe_allow_html=True)
@@ -618,7 +684,7 @@ with st.sidebar:
     st.link_button("Open API docs", f"{API_ROOT}/docs", width="stretch")
     st.caption("Dashboard and API are bound to this computer only.")
 
-overview_tab, scheduling_tab, requests_tab, experiments_tab, resources_tab = st.tabs(["Overview", "Scheduling", "Requests", "Experiments", "Resources"])
+overview_tab, scheduling_tab, requests_tab, experiments_tab, resources_tab, models_tab = st.tabs(["Overview", "Scheduling", "Requests", "Experiments", "Resources", "Models"])
 with overview_tab:
     render_overview()
 with scheduling_tab:
@@ -629,3 +695,5 @@ with experiments_tab:
     render_experiments()
 with resources_tab:
     render_resources()
+with models_tab:
+    render_models()
