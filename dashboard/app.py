@@ -210,7 +210,6 @@ def render_overview() -> None:
         models, _ = api_get("/api/v1/models")
         system = system or {}
         queue = queue or {}
-        metrics = metrics or {}
         selected_model = (models or {}).get("default", settings.default_model)
         ready = bool(health and health.get("backend_available"))
 
