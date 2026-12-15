@@ -29,6 +29,9 @@ class InferenceRequest(BaseModel):
     required_quality: float = Field(default=0.5, ge=0, le=1)
     deadline_ms: int | None = Field(default=None, ge=1)
     temperature: float = Field(default=0.2, ge=0, le=2)
+    model: str | None = Field(default=None, min_length=1, max_length=200)
+    auto_route: bool = True
+    latency_target_ms: int | None = Field(default=None, ge=1)
 
 
 class QueuedRequest:
@@ -46,7 +49,11 @@ class QueuedRequest:
         self.required_quality = data.required_quality
         self.deadline_ms = data.deadline_ms
         self.temperature = data.temperature
+        self.requested_model = data.model
+        self.auto_route = data.auto_route
+        self.latency_target_ms = data.latency_target_ms
         self.selected_model: str | None = None
+        self.routing_reason: str | None = None
         self.status = RequestStatus.PENDING
         self.result: dict | None = None
         self.error: str | None = None
@@ -65,7 +72,9 @@ class QueuedRequest:
                 "task_type": self.task_type, "input_tokens": self.input_tokens, "max_output_tokens": self.max_output_tokens,
                 "estimated_output_tokens": self.estimated_output_tokens, "complexity_score": self.complexity_score,
                 "priority": self.priority, "required_quality": self.required_quality, "deadline_ms": self.deadline_ms,
+                "requested_model": self.requested_model, "auto_route": self.auto_route, "latency_target_ms": self.latency_target_ms,
                 "selected_model": self.selected_model, "status": self.status.value,
+                "routing_reason": self.routing_reason,
                 "result": self.result, "error": self.error,
                 "scheduling_explanation": self.scheduling_explanation,
                 "admission_wait_reason": self.admission_wait_reason,

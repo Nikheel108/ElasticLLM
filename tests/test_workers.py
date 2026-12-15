@@ -24,7 +24,8 @@ async def test_worker_runs_request_and_persists_measurements(tmp_path,monkeypatc
     try:
         item=await queue.submit(InferenceRequest(prompt="test"))
         for _ in range(100):
-            if item.status in (RequestStatus.COMPLETED,RequestStatus.FAILED) and database.rows("inference_runs"): break
+            stored=database.get_request(item.request_id)
+            if item.status in (RequestStatus.COMPLETED,RequestStatus.FAILED) and stored and stored["status"] in {"COMPLETED","FAILED"}: break
             await asyncio.sleep(.01)
         assert item.status is RequestStatus.COMPLETED
         assert item.result["ttft_ms"] is None

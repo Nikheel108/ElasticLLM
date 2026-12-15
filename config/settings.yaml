@@ -17,3 +17,8 @@ scheduler_time_weight: 0.02
 scheduler_aging_weight: 2
 scheduler_urgency_weight: 2
 dashboard_port: 8501
+qara_quality_weight: 0.55
+qara_latency_weight: 0.30
+qara_resource_weight: 0.15
+model_keep_alive: 5m
+model_context_length: 4096

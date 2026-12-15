@@ -45,3 +45,12 @@ def test_scheduler_preview_exposes_order_and_admission(monkeypatch):
     assert data["policy"]=="raads" and data["selected_request_id"]==data["requests"][0]["request_id"]
     assert data["requests"][0]["estimated_execution_time_seconds"] > 0
     assert "eligible" in data["admission"]
+
+def test_scheduling_experiment_endpoint_still_starts():
+    from app.api.routes import router
+    async def runner(*args,**kwargs): return []
+    app=FastAPI(); app.include_router(router); app.state.experiments={}; app.state.experiment_runner=runner
+    with TestClient(app) as client:
+        response=client.post("/api/v1/experiments/run?count=1&arrival_rate=1&repetitions=1&scenario=short&seed=4")
+    assert response.status_code==202
+    assert response.json()["policies"]==["fifo","sjf","priority","raads"]
