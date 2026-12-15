@@ -10,6 +10,13 @@ from app.routing.quality import evaluate, rouge_l, token_f1
 from app.schemas import InferenceRequest, QueuedRequest
 from app.storage.database import Database
 from app.inference.base import GenerationResult
+from app.experiments.routing_results import display_routing_reason,model_distribution,model_switch_count,ollama_processor_placement
+from app.experiments.runner import run_model_routing_experiment
+from app.core.admission_controller import AdmissionController
+from app.core.queue_manager import QueueManager
+from app.core.scheduler import Scheduler
+from app.core.worker_manager import WorkerManager
+from app.monitoring.metrics import Metrics
 
 
 def test_discovery_empty_and_missing_name():
@@ -74,6 +81,48 @@ def test_quality_metrics():
     assert rouge_l("Cats are companions","Cats are companions") == 1.0
     assert evaluate("code","def add(a,b): return a+b","def add(a,b): return a+b")==("code_correctness",1.0)
     assert evaluate("code","not valid python !","ref")==("code_correctness",0.0)
+
+
+def test_model_distribution_switches_and_missing_reasons():
+    rows=[{"selected_model":"a"},{"selected_model":"a"},{"selected_model":"b"},{"selected_model":None}]
+    assert model_distribution(rows)==[{"model":"No model selected","requests":1,"percent":25.0},{"model":"a","requests":2,"percent":50.0},{"model":"b","requests":1,"percent":25.0}]
+    assert model_switch_count(rows)==1
+    assert display_routing_reason(None)=="Not recorded"
+
+
+def test_processor_placement_and_unavailable_gpu_telemetry(monkeypatch):
+    assert ollama_processor_placement(100,0)=="CPU"
+    assert ollama_processor_placement(100,100)=="GPU"
+    assert ollama_processor_placement(100,25)=="mixed"
+    assert ollama_processor_placement(0,0)=="unknown"
+    monkeypatch.setattr("app.monitoring.system_monitor.shutil.which",lambda _:None)
+    from app.monitoring.system_monitor import sample_system
+    telemetry=sample_system()
+    assert telemetry["gpu_available"] is False and telemetry["gpu_utilization"] is None
+
+
+@pytest.mark.asyncio
+async def test_model_routing_experiment_records_fixed_and_qara_requests(tmp_path,monkeypatch):
+    monkeypatch.setattr("app.core.admission_controller.sample_system",lambda:{"ram_percent":10,"gpu_memory_used_gb":None,"gpu_memory_total_gb":None})
+    db=Database(str(tmp_path/"routing-experiment.sqlite")); db.initialize()
+    class Backend:
+        async def models(self): return [{"name":"qwen2.5:1.5b"},{"name":"gemma2:2b"}]
+        async def generate(self,prompt,model,max_tokens,temperature,**kwargs): return GenerationResult("ok",model,3,2,1,10,12,None)
+    registry=ModelRegistry(db,4096); registry.refresh({"models":await Backend().models()})
+    scheduler=Scheduler("sjf"); queue=QueueManager(20)
+    workers=WorkerManager(queue,scheduler,ModelRouter(default_model="qwen2.5:1.5b"),AdmissionController(1),Backend(),db,Metrics(),"qwen2.5:1.5b",1,registry,SimpleNamespace(model_keep_alive="5m",model_context_length=4096))
+    await workers.start()
+    try:
+        results=await run_model_routing_experiment(workers,queue,"exp-1",2,100,"short",7,[
+            {"name":"Fixed gemma","mode":"manual","model":"gemma2:2b"},
+            {"name":"QARA automatic","mode":"automatic","model":None}])
+        fixed=db.model_routing_requests("exp-1","Fixed gemma")
+        automatic=db.model_routing_requests("exp-1","QARA automatic")
+        assert len(fixed)==len(automatic)==2
+        assert all(row["selected_model"]=="gemma2:2b" and row["routing_reason"]=="manual model selection" for row in fixed)
+        assert all(row["selected_model"] and row["routing_reason"].startswith("QARA selected") for row in automatic)
+        assert results[0]["summary"]["succeeded"]==2 and scheduler.policy=="sjf"
+    finally: await workers.stop()
 
 
 def test_sequential_benchmark_records_measurements_and_quality(tmp_path,monkeypatch):

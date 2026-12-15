@@ -14,6 +14,14 @@ router=APIRouter()
 class DefaultModelUpdate(BaseModel):
     model: str = Field(min_length=1,max_length=200)
 
+class ModelRoutingExperimentRequest(BaseModel):
+    mode: str
+    models: list[str] = Field(default_factory=list)
+    count: int = Field(default=10,ge=1,le=1000)
+    arrival_rate: float = Field(default=1.0,gt=0)
+    scenario: str = "mixed"
+    seed: int = 42
+
 @router.get("/health")
 async def health(request: Request):
     app=request.app.state; available=await app.backend.is_available()
@@ -25,7 +33,18 @@ async def system_status(request: Request):
     # Admission.status() already takes the current whole-host resource sample.
     # Reuse it here instead of running nvidia-smi/psutil a second time per poll.
     telemetry=admission["telemetry"]
-    return {**telemetry,"active_requests":sum(r.status==RequestStatus.RUNNING for r in rows),"waiting_requests":len(pending),"active_workers":admission["active"],"worker_capacity":app.settings.worker_count,"max_concurrency":admission["max_concurrency"],"scheduling_policy":app.workers.scheduler.policy,
+    try:
+        running=await app.backend.running_models()
+        ollama_models=[]
+        for model in running:
+            from app.experiments.routing_results import ollama_processor_placement
+            size=int(model.get("size") or 0); vram=int(model.get("size_vram") or 0)
+            placement=ollama_processor_placement(size,vram)
+            ollama_models.append({"name":model.get("name"),"size_bytes":size,"vram_bytes":vram,"processor_placement":placement})
+    except Exception: ollama_models=[]
+    return {**telemetry,"ollama_loaded_models":ollama_models,"ollama_loaded_model":", ".join(m["name"] for m in ollama_models if m.get("name")) or None,
+            "ollama_processor_placement":ollama_models[0]["processor_placement"] if len(ollama_models)==1 else "mixed" if ollama_models else "unknown",
+            "active_requests":sum(r.status==RequestStatus.RUNNING for r in rows),"waiting_requests":len(pending),"active_workers":admission["active"],"worker_capacity":app.settings.worker_count,"max_concurrency":admission["max_concurrency"],"scheduling_policy":app.workers.scheduler.policy,
             "scheduler_throughput_tokens_per_second":app.workers.scheduler.throughput_tps,"scheduler_estimate_source":app.workers.scheduler.estimate_source}
 @router.post("/api/v1/requests",response_model=RequestAccepted,status_code=202)
 async def submit(data: InferenceRequest, request: Request):
@@ -163,6 +182,38 @@ async def start_experiment(request: Request, count: int=100, arrival_rate: float
     task=asyncio.create_task(request.app.state.experiment_runner(count,arrival_rate,repetitions,experiment_id,scenario,seed))
     request.app.state.experiments[experiment_id]={"task":task,"started_at":datetime.now(timezone.utc).isoformat(),"scenario":scenario,"seed":seed,"count":count,"repetitions":repetitions}
     return {"experiment_id":experiment_id,"comparison_id":experiment_id,"status":"RUNNING","scenario":scenario,"seed":seed,"policies":["fifo","sjf","priority","raads"]}
+
+@router.post("/api/v1/experiments/model-routing/run",status_code=202)
+async def start_model_routing_experiment(data: ModelRoutingExperimentRequest,request: Request):
+    app=request.app.state
+    if data.mode not in {"fixed","automatic","baselines"}: raise HTTPException(422,"mode must be fixed, automatic, or baselines")
+    if data.scenario not in SCENARIOS: raise HTTPException(422,f"scenario must be one of: {', '.join(SCENARIOS)}")
+    try: app.registry.refresh({"models":await app.backend.models()})
+    except Exception as exc: raise HTTPException(503,f"Could not discover installed Ollama models: {exc}")
+    available=set(app.registry.identifiers())
+    if data.mode=="automatic": configurations=[{"name":"QARA automatic","mode":"automatic","model":None}]
+    else:
+        models=list(dict.fromkeys(data.models))
+        if not models: raise HTTPException(422,"Select at least one installed model")
+        unknown=set(models)-available
+        if unknown: raise HTTPException(422,"Models are not currently installed: "+", ".join(sorted(unknown)))
+        if data.mode=="fixed" and len(models)!=1: raise HTTPException(422,"Fixed Model requires exactly one model")
+        configurations=[{"name":name,"mode":"manual","model":name} for name in models]
+    if any(not info["task"].done() for info in app.experiments.values()): raise HTTPException(409,"Another experiment is already running")
+    experiment_id=str(uuid.uuid4())
+    async def run_model_routing():
+        from app.experiments.runner import run_model_routing_experiment
+        return await run_model_routing_experiment(app.workers,app.queue,experiment_id,data.count,data.arrival_rate,data.scenario,data.seed,configurations)
+    task=asyncio.create_task(run_model_routing())
+    app.experiments[experiment_id]={"task":task,"started_at":datetime.now(timezone.utc).isoformat(),"scenario":data.scenario,"seed":data.seed,"count":data.count,"type":"model_routing","configurations":configurations}
+    return {"experiment_id":experiment_id,"status":"RUNNING","type":"model_routing","mode":data.mode,"configurations":configurations,"seed":data.seed}
+
+@router.get("/api/v1/experiments/model-routing/{experiment_id}/{configuration}/requests")
+async def model_routing_experiment_requests(experiment_id:str,configuration:str,request:Request):
+    info=request.app.state.experiments.get(experiment_id)
+    if not info or info.get("type")!="model_routing": raise HTTPException(404,"Model-routing experiment not found")
+    if not info["task"].done(): raise HTTPException(409,"Experiment is still running")
+    return await asyncio.to_thread(request.app.state.database.model_routing_requests,experiment_id,configuration)
 @router.get("/api/v1/experiments")
 async def experiments(request: Request):
     return [{"experiment_id":eid,"comparison_id":eid,"status":"COMPLETED" if info["task"].done() and not info["task"].exception() else "FAILED" if info["task"].done() else "RUNNING","started_at":info["started_at"],"scenario":info["scenario"],"seed":info["seed"]} for eid,info in request.app.state.experiments.items()]

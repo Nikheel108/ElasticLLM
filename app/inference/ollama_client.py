@@ -29,6 +29,14 @@ class OllamaClient:
         except (httpx.HTTPError, ValueError, KeyError) as exc:
             raise OllamaError(f"Could not list Ollama models: {exc}") from exc
 
+    async def running_models(self) -> list[dict]:
+        try:
+            async with httpx.AsyncClient(timeout=5) as client:
+                response=await client.get(f"{self.base_url}/api/ps"); response.raise_for_status()
+                return response.json().get("models",[])
+        except (httpx.HTTPError,ValueError,KeyError) as exc:
+            raise OllamaError(f"Could not inspect running Ollama models: {exc}") from exc
+
     async def generate(self, prompt: str, model: str, max_tokens: int, temperature: float, keep_alive: str | int | None = None, context_length: int | None = None) -> GenerationResult:
         started = time.perf_counter()
         try:

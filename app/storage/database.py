@@ -17,6 +17,8 @@ class Database:
             CREATE TABLE IF NOT EXISTS experiment_runs(experiment_id TEXT PRIMARY KEY, started_at TEXT, config TEXT, summary TEXT);
             CREATE TABLE IF NOT EXISTS model_quality_evaluations(id INTEGER PRIMARY KEY AUTOINCREMENT, model TEXT, task_type TEXT, metric TEXT, score REAL, prompt_id TEXT, created_at TEXT);
             CREATE TABLE IF NOT EXISTS model_benchmark_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, benchmark_id TEXT, seed INTEGER, model TEXT, task_type TEXT, prompt_id TEXT, backend TEXT, total_latency_ms REAL, ttft_ms REAL, input_tokens INTEGER, output_tokens INTEGER, output_tokens_per_second REAL, cpu_percent REAL, ram_used_gb REAL, ram_percent REAL, gpu_utilization REAL, gpu_memory_used_gb REAL, gpu_memory_total_gb REAL, answer TEXT, created_at TEXT);
+            CREATE TABLE IF NOT EXISTS model_routing_experiments(experiment_id TEXT, configuration TEXT, mode TEXT, model TEXT, started_at TEXT, completed_at TEXT, config TEXT, summary TEXT, PRIMARY KEY(experiment_id,configuration));
+            CREATE TABLE IF NOT EXISTS model_routing_experiment_requests(experiment_id TEXT, configuration TEXT, sequence INTEGER, request_id TEXT, PRIMARY KEY(experiment_id,configuration,request_id));
             """)
             columns={row[1] for row in db.execute("PRAGMA table_info(inference_runs)")}
             if "model" not in columns: db.execute("ALTER TABLE inference_runs ADD COLUMN model TEXT")
@@ -48,7 +50,7 @@ class Database:
             row=db.execute("SELECT * FROM requests WHERE request_id=?",(request_id,)).fetchone()
             return dict(row) if row else None
     def rows(self, table: str, limit=100):
-        allowed={"requests","inference_runs","routing_decisions","admission_decisions","system_telemetry","experiment_runs","model_quality_evaluations","model_benchmark_runs"}
+        allowed={"requests","inference_runs","routing_decisions","admission_decisions","system_telemetry","experiment_runs","model_quality_evaluations","model_benchmark_runs","model_routing_experiments"}
         if table not in allowed: raise ValueError("Invalid table")
         with sqlite3.connect(self.path) as db:
             db.row_factory=sqlite3.Row
@@ -78,3 +80,14 @@ class Database:
     def save_benchmark_run(self,row):
         with sqlite3.connect(self.path) as db:
             db.execute("INSERT INTO model_benchmark_runs(benchmark_id,seed,model,task_type,prompt_id,backend,total_latency_ms,ttft_ms,input_tokens,output_tokens,output_tokens_per_second,cpu_percent,ram_used_gb,ram_percent,gpu_utilization,gpu_memory_used_gb,gpu_memory_total_gb,answer,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",tuple(row.get(k) for k in ("benchmark_id","seed","model","task_type","prompt_id","backend","total_latency_ms","ttft_ms","input_tokens","output_tokens","output_tokens_per_second","cpu_percent","ram_used_gb","ram_percent","gpu_utilization","gpu_memory_used_gb","gpu_memory_total_gb","answer","created_at")))
+    def save_model_routing_experiment(self,experiment_id,configuration,mode,model,started_at,completed_at,config,summary):
+        import json
+        with sqlite3.connect(self.path) as db:
+            db.execute("INSERT OR REPLACE INTO model_routing_experiments VALUES(?,?,?,?,?,?,?,?)",(experiment_id,configuration,mode,model,started_at,completed_at,json.dumps(config),json.dumps(summary)))
+    def link_model_routing_request(self,experiment_id,configuration,sequence,request_id):
+        with sqlite3.connect(self.path) as db:
+            db.execute("INSERT OR REPLACE INTO model_routing_experiment_requests VALUES(?,?,?,?)",(experiment_id,configuration,sequence,request_id))
+    def model_routing_requests(self,experiment_id,configuration):
+        with sqlite3.connect(self.path) as db:
+            db.row_factory=sqlite3.Row
+            return [dict(r) for r in db.execute("SELECT l.sequence,r.request_id,r.status,r.task_type,r.model selected_model,r.routing_reason,r.error,r.submitted_at,ir.dispatch_at,ir.completion_at,ir.queue_wait_ms,ir.end_to_end_ms,ir.backend_duration_ms,ir.success FROM model_routing_experiment_requests l JOIN requests r USING(request_id) LEFT JOIN inference_runs ir USING(request_id) WHERE l.experiment_id=? AND l.configuration=? ORDER BY ir.dispatch_at,l.sequence",(experiment_id,configuration))]

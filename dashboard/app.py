@@ -88,13 +88,13 @@ def api_get_live(path: str):
 
 @st.cache_data(ttl=10, show_spinner=False)
 def load_table(table: str, limit: int = 1000) -> pd.DataFrame:
-    allowed = {"requests", "inference_runs", "system_telemetry", "experiment_runs", "routing_decisions", "admission_decisions", "model_quality_evaluations"}
+    allowed = {"requests", "inference_runs", "system_telemetry", "experiment_runs", "routing_decisions", "admission_decisions", "model_quality_evaluations", "model_routing_experiments"}
     if table not in allowed or not DATABASE_PATH.exists():
         return pd.DataFrame()
     try:
         with sqlite3.connect(DATABASE_PATH, timeout=2) as connection:
             return pd.read_sql_query(f"SELECT * FROM {table} ORDER BY rowid DESC LIMIT ?", connection, params=(limit,))
-    except sqlite3.Error:
+    except (sqlite3.Error, pd.errors.DatabaseError):
         return pd.DataFrame()
 
 
@@ -130,6 +130,23 @@ def show_empty(message: str, detail: str | None = None) -> None:
     st.info(message, icon="ℹ️")
     if detail:
         st.caption(detail)
+
+
+def gpu_status_panel(system: dict | None = None) -> None:
+    """Compact live device and Ollama process status, keeping their scopes distinct."""
+    if system is None:
+        system, _ = api_get_live("/system/status")
+    system=system or {}
+    st.markdown("**GPU and Ollama status**")
+    if not system.get("gpu_available"):
+        st.info("GPU telemetry unavailable; Ollama may be using CPU or a non-NVIDIA device.")
+    cols=st.columns(4)
+    cols[0].metric("GPU",system.get("gpu_name") or "Unavailable")
+    cols[1].metric("Device memory · used / total",memory_label(system.get("gpu_memory_used_gb"),system.get("gpu_memory_total_gb")))
+    cols[2].metric("Device GPU utilization",format_value(system.get("gpu_utilization"),"%"))
+    cols[3].metric("Ollama placement",system.get("ollama_processor_placement","unknown").upper())
+    st.caption(f"Ollama loaded model: `{system.get('ollama_loaded_model') or 'none reported'}` · Device memory available: {format_value(system.get('gpu_memory_available_gb'),' GB',2)} · Sample: {system.get('timestamp') or 'unavailable'}")
+    st.caption("GPU values describe the whole device. Ollama placement is from /api/ps and is not a per-request measurement.")
 
 
 def render_line_chart(frame: pd.DataFrame, x_name: str, y_names: list[str], alt: str, height: int = 280) -> None:
@@ -222,7 +239,7 @@ def render_overview() -> None:
         selected_model = (models or {}).get("default", settings.default_model)
         ready = bool(health and health.get("backend_available"))
 
-        st.subheader("Service snapshot", anchor=False)
+        st.subheader("System Status", anchor=False)
         st.markdown('<div class="section-note">Live host and queue readings refresh every second. Historical telemetry and inference records come from results/elasticllm.db. Experiment prompts are synthetic; recorded inference metrics come from local Ollama runs.</div>', unsafe_allow_html=True)
         cards = st.columns(4)
         cards[0].metric("Ollama backend", "Online" if ready else "Offline", help="Ollama reachability; health check is cached briefly to avoid repeated probes")
@@ -231,6 +248,10 @@ def render_overview() -> None:
         cards[3].metric("Failed", run_counts["failed"])
         st.caption(f"Persisted outcomes · {run_counts['total']:,} inference runs in SQLite. Live health and queue state come from the API.")
         st.caption(f"Model · `{selected_model}`　 |　 Policy · `{system.get('scheduling_policy', settings.scheduling_policy)}`　 |　 Workers · {system.get('active_workers', settings.worker_count)}")
+        with st.expander("GPU and Ollama",expanded=False):
+            gpu_status_panel(system)
+        with st.expander("How requests flow",expanded=False):
+            st.markdown("A **worker** takes an admitted request and calls Ollama. The **scheduling policy** chooses which waiting request runs next. **Automatic model routing** asks QARA to choose an installed model for each request. GPU utilization is whole-device activity, not a per-request reading.")
         if error:
             st.caption(f"Live API snapshot unavailable: {error}")
 
@@ -381,8 +402,80 @@ def render_requests() -> None:
             st.error(f"Could not cancel request: {exc}")
 
 
+def render_model_routing_results() -> None:
+    st.subheader("Model Routing Results",anchor=False)
+    frame=load_table("model_routing_experiments",1000)
+    if frame.empty:
+        show_empty("No model-routing experiment results yet.","Run one above; results come from persisted experiment and request records.")
+        gpu_status_panel()
+        return
+    ids=frame.sort_values("completed_at",ascending=False)["experiment_id"].drop_duplicates().tolist()
+    chosen=st.selectbox("Model-routing experiment",ids,key="routing-exp-id")
+    group=frame[frame.experiment_id==chosen]
+    configs=group.configuration.astype(str).tolist()
+    config_name=st.selectbox("Configuration",configs,key="routing-exp-config")
+    result=group[group.configuration==config_name].iloc[0]
+    summary=json.loads(result.summary) if isinstance(result.summary,str) else result.summary
+    requests=[]
+    try:
+        with sqlite3.connect(DATABASE_PATH,timeout=2) as connection:
+            requests=pd.read_sql_query("SELECT l.sequence,r.request_id,r.task_type,r.status,r.model selected_model,r.routing_reason,r.error,ir.dispatch_at,ir.queue_wait_ms,ir.backend_duration_ms,ir.end_to_end_ms,ir.success FROM model_routing_experiment_requests l JOIN requests r USING(request_id) LEFT JOIN inference_runs ir USING(request_id) WHERE l.experiment_id=? AND l.configuration=? ORDER BY ir.dispatch_at,l.sequence",connection,params=(chosen,config_name)).to_dict("records")
+    except sqlite3.Error: pass
+    cards=st.columns(5)
+    for col,label,key in zip(cards,["Submitted","Succeeded","Failed","Distinct models","Model switches"],["submitted","succeeded","failed","distinct_models","model_switches"]): col.metric(label,summary.get(key,"—"))
+    st.write({"Average response latency (ms)":summary.get("average_latency_ms"),"P95 latency (ms)":summary.get("p95_latency_ms"),"Experiment duration (s)":summary.get("duration_seconds"),"Throughput (requests/s)":summary.get("throughput_rps"),"Mode":result["mode"],"Model":result.get("model")})
+    st.markdown("**Requests handled by model**")
+    if requests:
+        from app.experiments.routing_results import model_distribution
+        distribution=pd.DataFrame(model_distribution(requests))
+        st.dataframe(distribution,hide_index=True,width="stretch",alt="Model selection count and share")
+        if not distribution.empty: st.bar_chart(distribution.set_index("model")[["requests"]])
+        history=pd.DataFrame(requests).sort_values(["dispatch_at","sequence"],na_position="last").reset_index(drop=True)
+        from app.experiments.routing_results import display_routing_reason
+        history["routing_mode"]=result["mode"]
+        history["routing_reason"]=history.routing_reason.map(display_routing_reason)
+        history["model_switch"]=history.selected_model.ne(history.selected_model.shift()) & history.selected_model.notna() & history.selected_model.shift().notna()
+        history.insert(0,"execution_order",range(1,len(history)+1))
+        st.markdown("**Request routing history**")
+        st.dataframe(history[[c for c in ("execution_order","request_id","task_type","selected_model","routing_mode","routing_reason","queue_wait_ms","backend_duration_ms","status") if c in history]],hide_index=True,width="stretch",alt="Request-level model routing decisions and measured timings")
+        st.markdown("**Model selections over execution order**")
+        st.dataframe(history[[c for c in ("execution_order","selected_model","model_switch") if c in history]],hide_index=True,width="stretch")
+    else: show_empty("No linked request records are available for this configuration.")
+    st.markdown("**GPU status during result review**")
+    gpu_status_panel()
+
+
 def render_experiments() -> None:
-    st.subheader("Experiment lab", anchor=False)
+    st.subheader("Run Experiments", anchor=False)
+    st.markdown('<div class="section-note">Compare scheduling policies or compare fixed-model runs with automatic QARA routing using measured request records.</div>', unsafe_allow_html=True)
+    experiment_type=st.selectbox("Experiment type",["Scheduling Comparison","Model Routing Comparison"],key="experiment-type")
+    if experiment_type=="Model Routing Comparison":
+        models,_=api_get("/api/v1/models")
+        installed=(models or {}).get("available",[])
+        with st.container(border=True):
+            st.markdown("**Model routing configuration**")
+            mode=st.selectbox("Routing setup",["Automatic QARA Routing","Fixed Model","Fixed Model Baselines"],help="Baselines run selected models separately on the same seeded prompts. Scheduler settings are held as they are.")
+            selected=[]
+            if mode=="Fixed Model": selected=[st.selectbox("Installed model",installed or ["No models available"],disabled=not installed)] if installed else []
+            elif mode=="Fixed Model Baselines": selected=st.multiselect("Models to compare",installed,default=installed[:min(2,len(installed))])
+            col_a,col_b,col_c=st.columns(3)
+            count=col_a.number_input("Requests per configuration",1,1000,20,step=5,key="routing-count")
+            arrival=col_b.number_input("Arrival rate (requests / sec)",0.01,100.0,1.0,step=.25,key="routing-arrival")
+            seed=col_c.number_input("Workload seed",0,2_147_483_647,42,key="routing-seed")
+            scenario=st.selectbox("Workload",["short","long","mixed","priorities","deadlines","burst","overload","recovery"],key="routing-scenario")
+            if st.button("Run model-routing comparison",type="primary",disabled=(mode!="Automatic QARA Routing" and not selected)):
+                payload={"mode":{"Automatic QARA Routing":"automatic","Fixed Model":"fixed","Fixed Model Baselines":"baselines"}[mode],"models":selected,"count":int(count),"arrival_rate":float(arrival),"scenario":scenario,"seed":int(seed)}
+                try:
+                    response=httpx.post(f"{API_ROOT}/api/v1/experiments/model-routing/run",json=payload,timeout=8); response.raise_for_status()
+                    st.session_state["active_experiment_id"]=response.json()["experiment_id"]; st.success(f"Experiment started · `{st.session_state['active_experiment_id']}`")
+                except httpx.HTTPError as exc: st.error(f"Could not start model-routing experiment: {exc}")
+        active_id=st.session_state.get("active_experiment_id")
+        if active_id:
+            state,_=api_get(f"/api/v1/experiments/{active_id}")
+            if state and state.get("status")=="RUNNING": st.info(f"Experiment `{active_id}` is running. Requests are processed by the configured worker count.")
+            elif state and state.get("status")=="FAILED": st.error(state.get("error","Experiment failed"))
+        render_model_routing_results()
+        return
     st.markdown('<div class="section-note">Compare FIFO, SJF, priority, and RAADS on the same seeded arrival trace. Only measured outcomes are reported.</div>', unsafe_allow_html=True)
     with st.container(border=True):
         st.markdown("**New policy comparison**")
@@ -584,7 +677,7 @@ def render_scheduling() -> None:
 
 
 def render_models() -> None:
-    st.subheader("Model management", anchor=False)
+    st.subheader("Model Management", anchor=False)
     st.markdown('<div class="section-note">Installed Ollama models, observed performance, and transparent QARA decisions.</div>', unsafe_allow_html=True)
     if st.button("Refresh installed models", key="refresh-models"):
         try:
