@@ -21,9 +21,10 @@ async def health(request: Request):
 @router.get("/system/status")
 async def system_status(request: Request):
     app=request.app.state
-    from app.monitoring.system_monitor import sample_system
     rows=await app.queue.snapshot(); pending=await app.queue.queue_snapshot(); admission=await app.admission.status()
-    telemetry=await asyncio.to_thread(sample_system)
+    # Admission.status() already takes the current whole-host resource sample.
+    # Reuse it here instead of running nvidia-smi/psutil a second time per poll.
+    telemetry=admission["telemetry"]
     return {**telemetry,"active_requests":sum(r.status==RequestStatus.RUNNING for r in rows),"waiting_requests":len(pending),"active_workers":admission["active"],"worker_capacity":app.settings.worker_count,"max_concurrency":admission["max_concurrency"],"scheduling_policy":app.workers.scheduler.policy,
             "scheduler_throughput_tokens_per_second":app.workers.scheduler.throughput_tps,"scheduler_estimate_source":app.workers.scheduler.estimate_source}
 @router.post("/api/v1/requests",response_model=RequestAccepted,status_code=202)

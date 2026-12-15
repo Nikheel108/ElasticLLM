@@ -75,6 +75,17 @@ def api_get(path: str):
         return None, str(exc)
 
 
+@st.cache_data(ttl=1, show_spinner=False)
+def api_get_live(path: str):
+    """Fetch a live snapshot at most once per second across dashboard reruns."""
+    try:
+        response = httpx.get(f"{API_ROOT}{path}", timeout=2.5)
+        response.raise_for_status()
+        return response.json(), None
+    except (httpx.HTTPError, ValueError) as exc:
+        return None, str(exc)
+
+
 @st.cache_data(ttl=10, show_spinner=False)
 def load_table(table: str, limit: int = 1000) -> pd.DataFrame:
     allowed = {"requests", "inference_runs", "system_telemetry", "experiment_runs", "routing_decisions", "admission_decisions", "model_quality_evaluations"}
@@ -87,7 +98,7 @@ def load_table(table: str, limit: int = 1000) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=10, show_spinner=False)
+@st.cache_data(ttl=1, show_spinner=False)
 def load_run_counts() -> dict[str, int]:
     """Count persisted outcomes so dashboard totals survive API restarts."""
     if not DATABASE_PATH.exists():
@@ -201,29 +212,40 @@ def experiment_frame() -> pd.DataFrame:
 
 
 def render_overview() -> None:
-    @st.fragment(run_every=15)
-    def live_summary():
+    @st.fragment(run_every=1)
+    def live_status():
         health, _ = api_get("/health")
-        system, _ = api_get("/system/status")
-        queue, _ = api_get("/api/v1/queue")
+        system, error = api_get_live("/system/status")
         run_counts = load_run_counts()
         models, _ = api_get("/api/v1/models")
         system = system or {}
-        queue = queue or {}
         selected_model = (models or {}).get("default", settings.default_model)
         ready = bool(health and health.get("backend_available"))
 
         st.subheader("Service snapshot", anchor=False)
-        st.markdown('<div class="section-note">Live status from the API; historical inference and telemetry from results/elasticllm.db. Experiment prompts are synthetic, while reported inference metrics come from actual local Ollama runs. Refreshed every 15 seconds.</div>', unsafe_allow_html=True)
+        st.markdown('<div class="section-note">Live host and queue readings refresh every second. Historical telemetry and inference records come from results/elasticllm.db. Experiment prompts are synthetic; recorded inference metrics come from local Ollama runs.</div>', unsafe_allow_html=True)
         cards = st.columns(4)
-        cards[0].metric("Backend", "Online" if ready else "Offline", help="Ollama local HTTP API reachability")
-        cards[1].metric("Active / waiting", f"{queue.get('active', system.get('active_requests', 0))} / {queue.get('waiting', system.get('waiting_requests', 0))}")
+        cards[0].metric("Ollama backend", "Online" if ready else "Offline", help="Ollama reachability; health check is cached briefly to avoid repeated probes")
+        cards[1].metric("Active / waiting", f"{system.get('active_requests', 0)} / {system.get('waiting_requests', 0)}")
         cards[2].metric("Completed", run_counts["succeeded"])
         cards[3].metric("Failed", run_counts["failed"])
         st.caption(f"Persisted outcomes · {run_counts['total']:,} inference runs in SQLite. Live health and queue state come from the API.")
         st.caption(f"Model · `{selected_model}`　 |　 Policy · `{system.get('scheduling_policy', settings.scheduling_policy)}`　 |　 Workers · {system.get('active_workers', settings.worker_count)}")
+        if error:
+            st.caption(f"Live API snapshot unavailable: {error}")
 
-        st.divider()
+        host = st.columns(4)
+        host[0].metric("CPU", format_value(system.get("cpu_percent"), "%"))
+        host[1].metric("RAM", format_value(system.get("ram_percent"), "%"))
+        host[2].metric("GPU utilization", format_value(system.get("gpu_utilization"), "%"))
+        host[3].metric("GPU memory", memory_label(system.get("gpu_memory_used_gb"), system.get("gpu_memory_total_gb")))
+        st.caption("GPU readings describe whole-device utilization and memory; they are not attributed to individual requests.")
+        if system.get("timestamp"):
+            st.caption(f"Latest host sample · {system['timestamp']}")
+
+    @st.fragment(run_every=15)
+    def historical_summary():
+        st.caption("Historical charts and request records refresh every 15 seconds.")
         left, right = st.columns([1.55, 1])
         with left:
             st.subheader("Resource trend", anchor=False)
@@ -238,16 +260,15 @@ def render_overview() -> None:
                 if len(plotted) > 80: plotted = plotted.iloc[:: max(1, len(plotted) // 80)]
                 render_line_chart(plotted, "timestamp", list(plotted.columns), "Host CPU, RAM, and GPU utilization over time", height=245)
         with right:
-            st.subheader("Latest host readings", anchor=False)
-            columns = st.columns(2)
-            columns[0].metric("CPU", format_value(system.get("cpu_percent"), "%"))
-            columns[1].metric("RAM", format_value(system.get("ram_percent"), "%"))
-            gpu_percent = system.get("gpu_utilization")
-            gpu_mem = system.get("gpu_memory_used_gb")
-            gpu_total = system.get("gpu_memory_total_gb")
-            columns[0].metric("GPU utilization", format_value(gpu_percent, "%"))
-            columns[1].metric("GPU memory", memory_label(gpu_mem, gpu_total))
-            st.caption("GPU telemetry is whole-device data; it is not attributed to an individual request.")
+            st.subheader("Telemetry coverage", anchor=False)
+            telemetry = load_table("system_telemetry", 240)
+            if telemetry.empty:
+                show_empty("No system telemetry recorded yet.", "Telemetry is collected while the backend is running.")
+            else:
+                st.metric("Recorded samples", f"{len(telemetry):,}")
+                if "timestamp" in telemetry:
+                    st.caption(f"Latest persisted sample · {telemetry['timestamp'].iloc[0]}")
+                st.caption("Persisted host history is sampled by the backend. The live status panel above shows the latest API snapshot.")
 
         st.divider()
         recent_runs = load_table("inference_runs", 100)
@@ -271,7 +292,8 @@ def render_overview() -> None:
                 },
             )
 
-    live_summary()
+    live_status()
+    historical_summary()
 
 
 def render_requests() -> None:
