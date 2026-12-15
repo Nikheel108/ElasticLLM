@@ -65,7 +65,7 @@ st.markdown(
 )
 
 
-@st.cache_data(ttl=3, show_spinner=False)
+@st.cache_data(ttl=10, show_spinner=False)
 def api_get(path: str):
     try:
         response = httpx.get(f"{API_ROOT}{path}", timeout=2.5)
@@ -75,7 +75,7 @@ def api_get(path: str):
         return None, str(exc)
 
 
-@st.cache_data(ttl=3, show_spinner=False)
+@st.cache_data(ttl=10, show_spinner=False)
 def load_table(table: str, limit: int = 1000) -> pd.DataFrame:
     allowed = {"requests", "inference_runs", "system_telemetry", "experiment_runs", "routing_decisions", "admission_decisions"}
     if table not in allowed or not DATABASE_PATH.exists():
@@ -85,6 +85,22 @@ def load_table(table: str, limit: int = 1000) -> pd.DataFrame:
             return pd.read_sql_query(f"SELECT * FROM {table} ORDER BY rowid DESC LIMIT ?", connection, params=(limit,))
     except sqlite3.Error:
         return pd.DataFrame()
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def load_run_counts() -> dict[str, int]:
+    """Count persisted outcomes so dashboard totals survive API restarts."""
+    if not DATABASE_PATH.exists():
+        return {"total": 0, "succeeded": 0, "failed": 0}
+    try:
+        with sqlite3.connect(DATABASE_PATH, timeout=2) as connection:
+            row = connection.execute(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN success=1 THEN 1 ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN success=0 THEN 1 ELSE 0 END),0) FROM inference_runs"
+            ).fetchone()
+        return {"total": int(row[0]), "succeeded": int(row[1]), "failed": int(row[2])}
+    except sqlite3.Error:
+        return {"total": 0, "succeeded": 0, "failed": 0}
 
 
 def format_value(value, suffix: str = "", digits: int = 1) -> str:
@@ -185,12 +201,12 @@ def experiment_frame() -> pd.DataFrame:
 
 
 def render_overview() -> None:
-    @st.fragment(run_every=5)
+    @st.fragment(run_every=15)
     def live_summary():
         health, _ = api_get("/health")
         system, _ = api_get("/system/status")
         queue, _ = api_get("/api/v1/queue")
-        metrics, _ = api_get("/api/v1/metrics")
+        run_counts = load_run_counts()
         models, _ = api_get("/api/v1/models")
         system = system or {}
         queue = queue or {}
@@ -199,12 +215,13 @@ def render_overview() -> None:
         ready = bool(health and health.get("backend_available"))
 
         st.subheader("Service snapshot", anchor=False)
-        st.markdown('<div class="section-note">Live service and measured workload, refreshed every five seconds.</div>', unsafe_allow_html=True)
+        st.markdown('<div class="section-note">Live status from the API; historical inference and telemetry from results/elasticllm.db. Experiment prompts are synthetic, while reported inference metrics come from actual local Ollama runs. Refreshed every 15 seconds.</div>', unsafe_allow_html=True)
         cards = st.columns(4)
         cards[0].metric("Backend", "Online" if ready else "Offline", help="Ollama local HTTP API reachability")
         cards[1].metric("Active / waiting", f"{queue.get('active', system.get('active_requests', 0))} / {queue.get('waiting', system.get('waiting_requests', 0))}")
-        cards[2].metric("Completed", metrics.get("succeeded", 0))
-        cards[3].metric("Failed", metrics.get("failed", 0))
+        cards[2].metric("Completed", run_counts["succeeded"])
+        cards[3].metric("Failed", run_counts["failed"])
+        st.caption(f"Persisted outcomes · {run_counts['total']:,} inference runs in SQLite. Live health and queue state come from the API.")
         st.caption(f"Model · `{selected_model}`　 |　 Policy · `{system.get('scheduling_policy', settings.scheduling_policy)}`　 |　 Workers · {system.get('active_workers', settings.worker_count)}")
 
         st.divider()
@@ -598,7 +615,7 @@ with st.sidebar:
     st.markdown(f"**Concurrency**\n\n`{settings.max_concurrency}`")
     st.divider()
     if st.button("Refresh data", width="stretch"):
-        api_get.clear(); load_table.clear(); st.rerun()
+        api_get.clear(); load_table.clear(); load_run_counts.clear(); st.rerun()
     st.link_button("Open API docs", f"{API_ROOT}/docs", width="stretch")
     st.caption("Dashboard and API are bound to this computer only.")
 
