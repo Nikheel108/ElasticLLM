@@ -1,6 +1,6 @@
 # ElasticLLM
 
-**ElasticLLM: An Adaptive, Resource-Aware Parallel LLM Inference and Serving Platform** is a local-first inference gateway and semester-one scheduling research prototype. Requests enter a bounded in-memory queue, a scheduling policy chooses dispatch order, resource-aware admission gates execution, and an async Ollama client performs local generation. SQLite stores request outcomes and telemetry. The initial model profile is `qwen2.5:1.5b`.
+**ElasticLLM: An Adaptive, Resource-Aware Parallel LLM Inference and Serving Platform** is a local-first inference gateway and semester-one scheduling research prototype. Requests enter a bounded in-memory queue, a scheduling policy chooses dispatch order, resource-aware admission gates execution, and an async Ollama client performs local generation. QARA can select from models discovered through Ollama. SQLite stores request outcomes, routing decisions, experiment results, and telemetry. The default configured model is `qwen2.5:1.5b`.
 
 ## Windows setup
 
@@ -27,17 +27,20 @@ The API binds to loopback only. Open `http://127.0.0.1:8501` for the dashboard. 
 
 ### Dashboard
 
-The dashboard is a local research console with five views:
+The dashboard is a local research console with six views:
 
-- **Overview** shows API and backend health, request counts, policy and worker settings, recent resource telemetry, and recent inference runs.
+- **Overview** shows API and backend health, request counts, policy and worker settings, recent resource telemetry, recent inference runs, and compact GPU/Ollama loaded-model status. Device GPU readings describe the whole device, not individual requests.
 - **Scheduling** shows current policy and queue order, RAADS execution estimates, waiting time, deadline urgency, score explanations, resource admission state, and measured comparisons.
 - **Requests** submits prompts, checks request status and output, and cancels requests that are still pending.
-- **Experiments** runs seeded policy-comparison campaigns, monitors progress, compares measured outcomes and repetition variability, and downloads the selected campaign as CSV.
+- **Experiments** runs seeded scheduling-policy comparisons or model-routing comparisons. Routing runs support automatic QARA selection, one fixed model, and fixed-model baselines on the same seeded prompts. Results include request-level model choices, reasons, distribution, and switches in execution order.
 - **Resources** displays host CPU, RAM, and available GPU telemetry alongside worker and queue state.
+- **Models** lists installed Ollama models, shows measured comparisons and routing history, and provides sequential model benchmarking.
 
 The dashboard reads live status from the API and historical records from `results/elasticllm.db`. It shows an unavailable or empty state when the API, database, or measurements are not available. Set `ELASTICLLM_API_URL` to point it at a different API address; the default is `http://127.0.0.1:8000`.
 
 After updating the application, stop and restart the API process with `Ctrl+C` and `.\.venv\Scripts\python.exe run.py`. This is required for backend changes to take effect. Then refresh the dashboard page.
+
+The API server runs with auto-reload disabled. Restart it after backend code changes to load new endpoints and initialize added SQLite tables; restarting Streamlit alone does not update the API process.
 
 ## Quick start and API
 
@@ -55,6 +58,10 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/v1/requests/$($accepted.reques
 ```
 
 Other endpoints include `/health`, `/system/status`, `/api/v1/queue`, `/api/v1/metrics`, `/api/v1/models`, and `/api/v1/policies`. Queue capacity is bounded; overload returns HTTP 429. Request cancellation is supported only while pending.
+
+Model-routing experiments are available at `POST /api/v1/experiments/model-routing/run` and are easiest to configure from **Experiments → Model Routing Comparison**. The request supports `mode` (`automatic`, `fixed`, or `baselines`), `models`, `count`, `arrival_rate`, `scenario`, and `seed`. Automatic mode uses QARA per request. Fixed and baseline modes use selected installed models. The experiment leaves the active scheduling policy unchanged. With the default one worker, requests run sequentially. Results and request history appear under **Model Routing Results** and are stored in SQLite.
+
+The Models page also offers a sequential Ollama benchmark through `POST /api/v1/models/benchmark?seed=42`. It runs the same small prompt suite on each installed model and records observed latency, token counts, available system telemetry, and labeled answer-quality scores. TTFT is unavailable with the non-streaming Ollama API. Benchmark outputs do not establish model superiority; run the benchmark on the target machine before comparing results.
 
 ## Scheduling and admission
 
