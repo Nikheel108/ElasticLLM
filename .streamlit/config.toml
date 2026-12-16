@@ -3,9 +3,9 @@ address = "127.0.0.1"
 port = 8501
 
 [theme]
-base = "dark"
-primaryColor = "#66e3bb"
-backgroundColor = "#0b1320"
-secondaryBackgroundColor = "#111c2c"
-textColor = "#e8eef7"
+base = "light"
+primaryColor = "#7c63a6"
+backgroundColor = "#f2f1f5"
+secondaryBackgroundColor = "#e7e4f0"
+textColor = "#1b1826"
 font = "sans serif"
