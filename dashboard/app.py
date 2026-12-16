@@ -6,14 +6,18 @@ import os
 import sqlite3
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 from app.config import Settings  # noqa: E402
+from dashboard.neural_shell import build_neural_shell_html  # noqa: E402
+from dashboard.trend_chart import build_trend_chart_html  # noqa: E402
 
 settings = Settings.load(PROJECT_ROOT / "config" / "settings.yaml")
 DATABASE_PATH = Path(settings.database_path)
@@ -28,37 +32,153 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+_LAVENDER_BG_SVG = quote(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 1100" preserveAspectRatio="xMidYMid slice">'
+    '<rect width="1440" height="1100" fill="#f2f1f5"/>'
+    # Upper-left pale lilac blob (contained vertically so repeat-y is seamless)
+    '<path d="M-20,90 C150,70 280,175 310,310 C340,445 190,535 -20,490 Z" fill="#dcd7ea" opacity="0.82"/>'
+    # Upper-right lavender blob + offset contour stroke
+    '<path d="M1460,40 C1250,35 1030,90 955,180 C880,270 795,295 815,410 C835,515 1015,475 1130,520 C1255,568 1365,610 1460,575 Z" fill="#9680b6" opacity="0.78"/>'
+    '<path d="M1460,20 C1235,10 990,72 910,172 C830,272 740,300 765,428 C790,542 990,498 1118,548 C1250,598 1365,638 1460,602" fill="none" stroke="#6f5c8f" stroke-width="1.45" opacity="0.56"/>'
+    # Lower-right pale lilac blob
+    '<path d="M1460,650 C1280,620 1110,675 1010,775 C910,875 955,1015 1175,1040 C1310,1055 1400,1025 1460,990 Z" fill="#dcd7ea" opacity="0.80"/>'
+    # Lower-left lavender blob + offset contour stroke
+    '<path d="M-20,575 C135,545 275,615 335,730 C395,845 545,875 565,980 C580,1055 320,1075 -20,1065 Z" fill="#9680b6" opacity="0.76"/>'
+    '<path d="M-20,545 C155,515 310,590 375,715 C440,840 595,868 615,990 C630,1072 340,1090 -20,1080" fill="none" stroke="#6f5c8f" stroke-width="1.45" opacity="0.56"/>'
+    '</svg>'
+)
+
 st.markdown(
-    """
+    f"""
     <style>
-    :root {
-      --ink: #e8eef7; --muted: #91a2b8; --panel: #111c2c;
-      --panel-soft: #162337; --line: rgba(155,177,207,.14);
-      --mint: #66e3bb; --blue: #83aaff; --amber: #f3be69; --red: #ff7b83;
-    }
-    .stApp { background: radial-gradient(ellipse at 8% 0%, #182b43 0%, #0b1320 48%); }
-    [data-testid="stHeader"] { background: transparent; }
-    .block-container { max-width: 1500px; padding-top: 1.7rem; padding-bottom: 3rem; }
-    [data-testid="stSidebar"] { background: #0d1725; border-right: 1px solid var(--line); }
-    [data-testid="stMetric"] { background: linear-gradient(145deg, #16263a, #111c2c); border: 1px solid var(--line); padding: 1rem 1.15rem; border-radius: 14px; }
-    [data-testid="stMetricLabel"] { color: var(--muted); }
-    [data-testid="stMetricValue"] { color: var(--ink); }
-    [data-testid="stMetricValue"] [data-testid="stMarkdownContainer"] p { font-size:1.42rem !important; line-height:1.25; white-space:normal; overflow:visible; text-overflow:clip; }
-    [data-testid="stMetricValue"] .stMarkdownEllipsis { overflow:visible; white-space:normal; text-overflow:clip; }
-    [data-testid="stTabs"] button { font-weight: 600; }
-    [data-testid="stTabs"] button[aria-selected="true"] { color: var(--mint); border-bottom-color: var(--mint); }
-    [data-testid="stDataFrame"] { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
-    div[data-testid="stForm"] { background: rgba(17,28,44,.8); border: 1px solid var(--line); padding: 1rem; border-radius: 14px; }
-    .hero { display:flex; align-items:center; gap:16px; margin: 0 0 1.5rem 0; }
-    .hero-mark { width:48px; height:48px; display:grid; place-items:center; border-radius:15px; color:#082018; font-size:24px; font-weight:800; background:linear-gradient(140deg,#77edc5,#7ea5ff); box-shadow:0 8px 34px rgba(102,227,187,.16); }
-    .hero-title { color:var(--ink); font-size:1.85rem; font-weight:750; letter-spacing:-.04em; line-height:1.1; }
-    .hero-subtitle { color:var(--muted); font-size:.92rem; margin-top:5px; }
-    .section-note { color:var(--muted); margin-top:-.6rem; margin-bottom:1rem; font-size:.9rem; }
-    .status-pill { display:inline-flex; align-items:center; gap:7px; padding:5px 10px; border:1px solid var(--line); border-radius:999px; color:var(--muted); font-size:.78rem; }
-    .status-dot { width:8px; height:8px; display:inline-block; border-radius:50%; background:var(--mint); box-shadow:0 0 10px rgba(102,227,187,.55); }
-    .status-dot.offline { background:var(--red); box-shadow:none; }
-    div.stButton > button[kind="primary"] { background:linear-gradient(100deg,#5edcb4,#91b4ff); color:#081a19; border:0; font-weight:700; }
-    div.stButton > button { border-radius:10px; }
+    @import url('https://fonts.googleapis.com/css2?family=Chakra+Petch:ital,wght@0,500;0,600;0,700;1,600;1,700&family=Orbitron:wght@600;700;800;900&display=swap');
+    :root {{
+      --ink: #1b1826; --muted: #3d374d; --panel: rgba(255,255,255,0.82);
+      --panel-soft: rgba(244,242,250,0.9); --line: rgba(124,99,166,0.22);
+      --mint: #0d9488; --accent: #7c63a6; --blue: #4f6fd6; --amber: #d97706; --red: #e11d48;
+      --font-display: 'Orbitron', 'Chakra Petch', sans-serif;
+      --font-ui: 'Chakra Petch', 'Segoe UI', sans-serif;
+    }}
+    html, body, .stApp {{ zoom: 1 !important; font-family: var(--font-ui) !important; color: var(--ink); }}
+    .stApp {{
+      background-color: #f2f1f5;
+    }}
+    [data-testid="stMain"] {{
+      background-color: #f2f1f5;
+      background-image: url("data:image/svg+xml,{_LAVENDER_BG_SVG}");
+      background-size: 100% auto;
+      background-position: top center;
+      background-repeat: repeat-y;
+      background-attachment: local;
+    }}
+    .stApp p, .stApp label, .stApp li, .stApp span:not([data-testid="stIconMaterial"]):not([class*="material"]), .stApp button, .stApp input, .stApp textarea {{
+      font-family: var(--font-ui);
+    }}
+    [data-testid="stIconMaterial"] {{
+      font-family: "Material Symbols Rounded", "Material Icons", sans-serif !important;
+      color: var(--muted);
+    }}
+    .stApp code, .stApp pre {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+      background: rgba(124, 99, 166, 0.10);
+      color: #422f68;
+      border-radius: 5px;
+    }}
+    [data-testid="stHeader"] {{ background: transparent; }}
+    .block-container {{ max-width: 1440px; padding-top: 1.15rem; padding-bottom: 2.2rem; }}
+    [data-testid="stElementContainer"]:has(iframe[data-testid="stIFrame"]) {{ width: 100% !important; }}
+    iframe[data-testid="stIFrame"] {{ width: 100% !important; max-width: 100% !important; }}
+    [data-stale="true"], [data-testid="stVerticalBlock"] [data-stale="true"], .stElementContainer[data-stale="true"] {{
+      opacity: 1 !important;
+      transition: none !important;
+    }}
+    [data-testid="stSidebar"] {{
+      background: #f8f7fc;
+      border-right: 1.25px solid rgba(124, 99, 166, 0.35);
+    }}
+    [data-testid="stMetric"] {{
+      background: #ffffff !important;
+      border: 1.25px solid #866bb3 !important;
+      box-shadow: 0 3px 12px rgba(67, 48, 104, 0.08);
+      padding: 0.82rem 1rem;
+      border-radius: 13px;
+    }}
+    [data-testid="stMetricLabel"] {{ color: var(--muted); font-size: 0.84rem; text-transform: uppercase; letter-spacing: 0.04em; }}
+    [data-testid="stMetricLabel"] p {{ font-size: 0.82rem !important; font-weight: 600; color: var(--muted); white-space: nowrap; }}
+    [data-testid="stMetricValue"] {{ color: var(--ink); }}
+    [data-testid="stMetricValue"] [data-testid="stMarkdownContainer"] p {{
+      font-family: var(--font-display) !important; font-weight: 700 !important; font-style: italic;
+      font-size: 1.16rem !important; letter-spacing: 0.03em; line-height: 1.25; color: var(--ink);
+      white-space: nowrap; overflow: visible; text-overflow: clip;
+      transform: skewX(-8deg); transform-origin: left center;
+    }}
+    [data-testid="stMetricValue"] .stMarkdownEllipsis {{ overflow:visible; white-space:normal; text-overflow:clip; }}
+    .stApp h1, .stApp h2, .stApp h3 {{
+      font-family: var(--font-display) !important; font-weight: 800 !important;
+      text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink);
+      transform: skewX(-10deg); transform-origin: left center;
+    }}
+    [data-testid="stTabs"] button {{
+      font-family: var(--font-display) !important; font-weight: 700 !important;
+      font-size: 0.78rem !important; text-transform: uppercase; letter-spacing: 0.06em;
+      color: var(--muted);
+    }}
+    [data-testid="stTabs"] button[aria-selected="true"] {{ color: #644896 !important; border-bottom-color: #7c63a6 !important; }}
+    [data-testid="stDataFrame"] {{
+      border: 1.25px solid #866bb3 !important; border-radius: 12px; overflow: hidden;
+      background: #ffffff !important;
+      box-shadow: 0 3px 12px rgba(67, 48, 104, 0.07);
+    }}
+    [data-testid="stExpander"], [data-testid="stExpander"] details {{
+      background: #ffffff !important;
+      border: 1.25px solid #866bb3 !important;
+      border-radius: 12px !important;
+      box-shadow: 0 3px 10px rgba(67, 48, 104, 0.06);
+    }}
+    [data-testid="stExpander"] details {{ border: 0 !important; box-shadow: none !important; }}
+    [data-testid="stVerticalBlockBorderWrapper"] {{
+      background: #ffffff !important;
+      border: 1.25px solid #866bb3 !important;
+      border-radius: 14px !important;
+      box-shadow: 0 3px 12px rgba(67, 48, 104, 0.07);
+    }}
+    [data-testid="stAlert"] {{
+      border: 1.25px solid #866bb3 !important;
+      border-radius: 12px !important;
+      background: #ffffff !important;
+    }}
+    div[data-testid="stForm"] {{
+      background: #ffffff !important;
+      border: 1.25px solid #866bb3 !important;
+      box-shadow: 0 3px 12px rgba(67, 48, 104, 0.07);
+      padding: 1rem; border-radius: 14px;
+    }}
+    .hero {{ display:flex; align-items:center; gap:14px; margin: 0 0 0.9rem 0; }}
+    .hero-mark {{
+      width:46px; height:46px; display:grid; place-items:center; border-radius:14px;
+      background:radial-gradient(circle at 50% 42%, #29203d 0%, #191326 100%);
+      border:1px solid rgba(124,99,166,.45); box-shadow:0 6px 20px rgba(67,48,104,.22); flex-shrink:0;
+    }}
+    @keyframes nodePulse {{ 0%, 100% {{ opacity: 0.55; transform: scale(0.92); }} 50% {{ opacity: 1; transform: scale(1.14); }} }}
+    @keyframes traceFlow {{ 0% {{ stroke-dashoffset: 28; }} 100% {{ stroke-dashoffset: 0; }} }}
+    .hero-tree-trace {{ stroke-dasharray: 4 3; animation: traceFlow 1.8s linear infinite; }}
+    .hero-tree-node {{ transform-box: fill-box; transform-origin: center; animation: nodePulse 2.4s ease-in-out infinite; }}
+    .hero-title {{
+      color:var(--ink); font-family: var(--font-display); font-size:1.68rem; font-weight:900;
+      text-transform:uppercase; letter-spacing:0.06em; line-height:1.1;
+      transform: skewX(-12deg); transform-origin: left center;
+    }}
+    .hero-subtitle {{ color:var(--muted); font-family: var(--font-ui); font-size:.88rem; letter-spacing:0.04em; text-transform:uppercase; margin-top:4px; }}
+    .section-note {{ color:var(--muted); margin-top:-.45rem; margin-bottom:0.85rem; font-size:.9rem; }}
+    .status-pill {{
+      display:inline-flex; align-items:center; gap:7px; padding:5px 11px;
+      background: #ffffff; border:1.25px solid #866bb3;
+      border-radius:999px; color:var(--ink); font-family: var(--font-display); font-size:.7rem; letter-spacing:0.06em;
+    }}
+    .status-dot {{ width:8px; height:8px; display:inline-block; border-radius:50%; background:#10b981; box-shadow:0 0 8px rgba(16,185,129,.45); }}
+    .status-dot.offline {{ background:var(--red); box-shadow:none; }}
+    div.stButton > button[kind="primary"] {{ background:linear-gradient(100deg,#866bb3,#624891); color:#ffffff; border:0; font-weight:700; }}
+    div.stButton > button {{ border-radius:10px; }}
     </style>
     """,
     unsafe_allow_html=True,
@@ -150,16 +270,10 @@ def gpu_status_panel(system: dict | None = None) -> None:
 
 
 def render_line_chart(frame: pd.DataFrame, x_name: str, y_names: list[str], alt: str, height: int = 280) -> None:
-    data = frame.reset_index() if frame.index.name == x_name else frame.copy()
-    st.echarts_chart({
-        "dataset": {"source": data},
-        "tooltip": {"trigger": "axis"},
-        "legend": {},
-        "xAxis": {"type": "time" if pd.api.types.is_datetime64_any_dtype(data[x_name]) else "category"},
-        "yAxis": {"type": "value"},
-        "series": [{"type": "line", "name": name, "showSymbol": False,
-                    "encode": {"x": x_name, "y": name}} for name in y_names],
-    }, height=height, alt=alt)
+    html = build_trend_chart_html(frame, x_name, y_names, alt=alt, height=height)
+    if not html:
+        return
+    components.html(html, height=height + 4, scrolling=False)
 
 
 def render_bar_chart(frame: pd.DataFrame, category: str, metrics: list[str], alt: str, height: int = 260) -> None:
@@ -176,8 +290,24 @@ def header() -> tuple[dict | None, str | None]:
     is_up = bool(health and health.get("backend_available"))
     dot_class = "status-dot" if is_up else "status-dot offline"
     state = "SERVICE ONLINE" if is_up else "API / BACKEND OFFLINE"
+    tree_emblem = (
+        '<svg width="30" height="30" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">'
+        '<defs><linearGradient id="tg" x1="18" y1="33" x2="18" y2="5" gradientUnits="userSpaceOnUse">'
+        '<stop offset="0%" stop-color="#f3be69"/><stop offset="55%" stop-color="#66e3bb"/><stop offset="100%" stop-color="#4ade80"/>'
+        '</linearGradient></defs>'
+        '<path class="hero-tree-trace" d="M10 32V27L16 22V14L10 9M18 33V12M26 32V27L20 22V14L26 9M18 14L13 7M18 14L23 7" stroke="url(#tg)" stroke-width="1.6" stroke-linecap="round"/>'
+        '<circle class="hero-tree-node" cx="10" cy="32" r="1.7" fill="#f3be69"/>'
+        '<circle class="hero-tree-node" cx="18" cy="33" r="1.7" fill="#f3be69" style="animation-delay:.4s"/>'
+        '<circle class="hero-tree-node" cx="26" cy="32" r="1.7" fill="#f3be69" style="animation-delay:.8s"/>'
+        '<circle class="hero-tree-node" cx="10" cy="9" r="2.1" fill="#66e3bb" style="animation-delay:.3s"/>'
+        '<circle class="hero-tree-node" cx="13" cy="7" r="2.2" fill="#4ade80" style="animation-delay:.7s"/>'
+        '<circle class="hero-tree-node" cx="18" cy="5.5" r="2.4" fill="#66e3bb" style="animation-delay:1.1s"/>'
+        '<circle class="hero-tree-node" cx="23" cy="7" r="2.2" fill="#4ade80" style="animation-delay:.5s"/>'
+        '<circle class="hero-tree-node" cx="26" cy="9" r="2.1" fill="#66e3bb" style="animation-delay:.9s"/>'
+        '</svg>'
+    )
     st.markdown(
-        f'<div class="hero"><div class="hero-mark">E</div><div><div class="hero-title">ElasticLLM</div>'
+        f'<div class="hero"><div class="hero-mark">{tree_emblem}</div><div><div class="hero-title">ElasticLLM</div>'
         f'<div class="hero-subtitle">Adaptive inference · local research console</div></div>'
         f'<div style="margin-left:auto"><span class="status-pill"><span class="{dot_class}"></span>{state}</span></div></div>',
         unsafe_allow_html=True,
@@ -250,8 +380,6 @@ def render_overview() -> None:
         st.caption(f"Model · `{selected_model}`　 |　 Policy · `{system.get('scheduling_policy', settings.scheduling_policy)}`　 |　 Workers · {system.get('active_workers', settings.worker_count)}")
         with st.expander("GPU and Ollama",expanded=False):
             gpu_status_panel(system)
-        with st.expander("How requests flow",expanded=False):
-            st.markdown("A **worker** takes an admitted request and calls Ollama. The **scheduling policy** chooses which waiting request runs next. **Automatic model routing** asks QARA to choose an installed model for each request. GPU utilization is whole-device activity, not a per-request reading.")
         if error:
             st.caption(f"Live API snapshot unavailable: {error}")
 
@@ -278,7 +406,7 @@ def render_overview() -> None:
                 telemetry = telemetry.sort_values("timestamp").tail(240).copy()
                 telemetry["timestamp"] = pd.to_datetime(telemetry["timestamp"], errors="coerce")
                 plotted = telemetry.dropna(subset=["timestamp"]).set_index("timestamp")[chart_columns].rename(columns={"cpu_percent": "CPU %", "ram_percent": "RAM %", "gpu_utilization": "GPU %"})
-                if len(plotted) > 80: plotted = plotted.iloc[:: max(1, len(plotted) // 80)]
+                if len(plotted) > 48: plotted = plotted.iloc[:: max(1, len(plotted) // 48)]
                 render_line_chart(plotted, "timestamp", list(plotted.columns), "Host CPU, RAM, and GPU utilization over time", height=245)
         with right:
             st.subheader("Telemetry coverage", anchor=False)
@@ -314,6 +442,45 @@ def render_overview() -> None:
             )
 
     live_status()
+    health_snap, _ = api_get("/health")
+    recent_snap = load_table("inference_runs", 1)
+    online = bool(health_snap and health_snap.get("backend_available"))
+    latest_tps = "Awaiting run"
+    latest_lat = "No samples"
+    if not recent_snap.empty:
+        row0 = recent_snap.iloc[0]
+        if pd.notna(row0.get("tokens_per_second")):
+            latest_tps = f"{float(row0['tokens_per_second']):.1f} tok/s"
+        if pd.notna(row0.get("end_to_end_ms")):
+            latest_lat = f"{float(row0['end_to_end_ms']):.0f} ms"
+    components.html(
+        build_neural_shell_html(
+            title="NEURAL SHELL",
+            subtitle="REQUEST PIPELINE · SCHEDULER WEIGHTS · EXECUTION FLOW",
+            badges=[
+                f"TIMEOUT: {settings.request_timeout:.0f}s",
+                f"STARVE GUARD: {settings.scheduler_starvation_seconds:.0f}s",
+            ],
+            inputs=[
+                {"label": "API Intake", "value": "POST /requests", "sub": "GATEWAY", "color": "#66e3bb", "ratio": 1.0 if online else 0.15},
+                {"label": "Queue Capacity", "value": f"{settings.max_queue_size:,} max", "sub": "BOUNDED", "color": "#83aaff", "ratio": 0.6},
+                {"label": "RAADS Weights", "value": f"T:{settings.scheduler_time_weight:g} A:{settings.scheduler_aging_weight:g} U:{settings.scheduler_urgency_weight:g}", "sub": "RANKING", "color": "#38bdf8", "ratio": 0.75},
+                {"label": "QARA Weights", "value": f"Q:{settings.qara_quality_weight:g} L:{settings.qara_latency_weight:g} R:{settings.qara_resource_weight:g}", "sub": "ROUTING", "color": "#f3be69", "ratio": 0.7},
+                {"label": "Pressure Caps", "value": f"RAM {settings.max_ram_percent:.0f}% · GPU {settings.max_gpu_memory_percent:.0f}%", "sub": "ADMISSION", "color": "#66e3bb", "ratio": settings.max_ram_percent / 100.0},
+            ],
+            outputs=[
+                {"label": "Worker Pool", "value": f"{settings.worker_count}w · {settings.max_concurrency} conc", "sub": "POOL", "color": "#66e3bb", "ratio": 0.72},
+                {"label": "Ollama Engine", "value": "/api/generate", "sub": "LOCAL", "color": "#38bdf8", "ratio": 0.85 if online else 0.15},
+                {"label": "Token Limit", "value": f"{settings.max_output_tokens} out", "sub": f"CTX {settings.model_context_length}", "color": "#83aaff", "ratio": min(1.0, settings.max_output_tokens / max(1, settings.model_context_length) + 0.15)},
+                {"label": "Latest Throughput", "value": latest_tps, "sub": "OUTPUT", "color": "#38bdf8", "ratio": 0.68 if latest_tps != "Awaiting run" else 0.08},
+                {"label": "Latest Latency", "value": latest_lat, "sub": "E2E", "color": "#f3be69", "ratio": 0.55 if latest_lat != "No samples" else 0.08},
+            ],
+            active=online,
+            height=340,
+        ),
+        height=344,
+        scrolling=False,
+    )
     historical_summary()
 
 
